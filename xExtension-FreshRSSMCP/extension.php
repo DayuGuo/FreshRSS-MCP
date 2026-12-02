@@ -11,6 +11,14 @@ final class FreshRSSMCPExtension extends Minz_Extension {
 		$this->registerController('mcpReader');
 		$this->registerViews();
 		$this->registerTranslates();
+		// Use the existing web entry point so OAuth clients can append their own query string.
+		$this->registerHook(Minz_HookType::FreshrssInit, static function (): void {
+			if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET' && !isset($_GET['c']) && !isset($_GET['a'])
+				&& isset($_GET['response_type'], $_GET['client_id'], $_GET['resource'])
+				&& $_GET['resource'] === \FreshRSSMCP\Endpoint::url()) {
+				Minz_Request::forward(['c' => 'mcpReader', 'a' => 'authorize']);
+			}
+		});
 		$this->registerHook(Minz_HookType::ApiMisc, [\FreshRSSMCP\Endpoint::class, 'handle']);
 		$this->registerHook(Minz_HookType::MenuConfigurationEntry, static function (): string {
 			if (!FreshRSS_Auth::hasAccess() || !FreshRSS_Auth::accessNeedsLogin()) {

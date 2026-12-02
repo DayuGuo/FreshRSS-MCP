@@ -8,6 +8,8 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - name: Installer upgrade and file permissions
+        run: python3 tests/installer.py
       - name: OAuth unit tests
         run: php tests/oauth.php
       - name: OAuth, private unread articles and Docker persistence

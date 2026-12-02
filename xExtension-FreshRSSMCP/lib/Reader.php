@@ -55,9 +55,10 @@ final class Reader {
 			}
 			$source = FreshRSS_Factory::createFeedDao($username)->searchById($entry->feedId());
 			$content = self::text($entry->content(false));
+			$body = self::clip($content, 18000);
 			return self::summary($entry, $source) + [
-				'text' => mb_substr($content, 0, 18000, 'UTF-8'),
-				'truncated' => mb_strlen($content, 'UTF-8') > 18000,
+				'text' => $body,
+				'truncated' => $body !== $content,
 			];
 		}
 
@@ -82,31 +83,42 @@ final class Reader {
 		if (!is_string($query) || strlen($query) > 1024) {
 			throw new InvalidArgumentException('query must be a string of up to 1024 bytes.');
 		}
-		$minimum = array_key_exists('since', $args) ? self::microseconds($args['since']) : 0;
-		$until = array_key_exists('until', $args) ? self::microseconds($args['until']) : null;
-		if ($until !== null && $until <= $minimum) {
+		$since = array_key_exists('since', $args) ? self::parseDate($args['since']) : new DateTimeImmutable('@0');
+		$until = array_key_exists('until', $args) ? self::parseDate($args['until']) : null;
+		if ($until !== null && $until <= $since) {
 			throw new InvalidArgumentException('until must be later than since.');
 		}
-		$maximum = $until === null ? null : $until - 1;
+		$minimum = self::entryKey($since);
+		// The DAO uses inclusive bounds. DateTime performs this subtraction even on 32-bit PHP.
+		$maximum = $until === null ? null : self::entryKey($until->modify('-1 microsecond'));
 		if (array_key_exists('cursor', $args)) {
-			$cursor = (int)self::articleId($args['cursor']);
-			$maximum = min($maximum ?? PHP_INT_MAX, $cursor);
+			$cursor = self::articleId($args['cursor']);
+			if ($maximum === null || self::compareKeys($cursor, $maximum) < 0) {
+				$maximum = $cursor;
+			}
 		}
-		if ($maximum !== null && ($maximum < $minimum || $maximum === 0)) {
+		if ($maximum !== null && ($maximum === '0' || self::compareKeys($maximum, $minimum) < 0)) {
 			return ['articles' => [], 'next_cursor' => null];
 		}
 		$state = ($args['unread_only'] ?? false) ? FreshRSS_Entry::STATE_NOT_READ : FreshRSS_Entry::STATE_ALL;
-		if ($args['starred_only'] ?? false) {
+		$starred = $args['starred_only'] ?? false;
+		if ($starred) {
 			$state |= FreshRSS_Entry::STATE_FAVORITE;
 		}
-		$type = isset($args['feed_id']) ? 'f' : (isset($args['category_id']) ? 'c' : 'A');
+		$type = match (true) {
+			isset($args['feed_id']) => 'f',
+			isset($args['category_id']) => 'c',
+			$starred => 'S',
+			default => 'A',
+		};
 		try {
-			$filters = $query === '' ? null : new FreshRSS_BooleanSearch($query);
+			// The native DAO also consults the context when a query explicitly selects feed visibility.
+			FreshRSS_Context::$search = new FreshRSS_BooleanSearch($query);
 		} catch (\Minz_BadRequestException) {
 			throw new InvalidArgumentException('FreshRSS could not parse this search expression.');
 		}
 		$matches = $entries->listWhere($type, $args['feed_id'] ?? $args['category_id'] ?? 0,
-			$state, $filters, id_min: (string)$minimum, id_max: (string)($maximum ?? 0), limit: $limit + 1);
+			$state, FreshRSS_Context::$search, id_min: $minimum, id_max: $maximum ?? '0', limit: $limit + 1);
 		$feedDao = FreshRSS_Factory::createFeedDao($username);
 		$sources = [];
 		$articles = [];
@@ -119,7 +131,7 @@ final class Reader {
 			}
 			$source = $sources[$entry->feedId()] ??= $feedDao->searchById($entry->feedId());
 			$articles[] = self::summary($entry, $source) + [
-				'excerpt' => mb_substr(self::text($entry->content(false)), 0, 350, 'UTF-8'),
+				'excerpt' => self::clip(self::text($entry->content(false)), 350),
 			];
 		}
 		return ['articles' => $articles, 'next_cursor' => $nextCursor];
@@ -133,7 +145,15 @@ final class Reader {
 		return $value;
 	}
 
-	private static function microseconds(mixed $value): int {
+	private static function compareKeys(string $left, string $right): int {
+		return (strlen($left) <=> strlen($right)) ?: strcmp($left, $right);
+	}
+
+	private static function entryKey(DateTimeImmutable $date): string {
+		return ltrim($date->format('Uu'), '0') ?: '0';
+	}
+
+	private static function parseDate(mixed $value): DateTimeImmutable {
 		if (!is_string($value) || !preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/D', $value)) {
 			throw new InvalidArgumentException('Use an RFC 3339 date and time with an explicit timezone.');
 		}
@@ -142,10 +162,21 @@ final class Reader {
 		} catch (\Exception) {
 			throw new InvalidArgumentException('Invalid date or time.');
 		}
-		if (DateTimeImmutable::getLastErrors() !== false || $date->getTimestamp() < 0) {
+		if (DateTimeImmutable::getLastErrors() !== false || str_starts_with($date->format('U'), '-')) {
 			throw new InvalidArgumentException('Invalid date or time.');
 		}
-		return $date->getTimestamp() * 1000000 + (int)$date->format('u');
+		return $date;
+	}
+
+	private static function clip(string $text, int $characters): string {
+		if (strlen($text) <= $characters) {
+			return $text;
+		}
+		if (function_exists('mb_substr')) {
+			return mb_substr($text, 0, $characters, 'UTF-8');
+		}
+		// mbstring is optional for a manually installed FreshRSS.
+		return preg_match('/\A.{0,' . $characters . '}/su', $text, $match) === 1 ? $match[0] : '';
 	}
 
 	private static function feedName(?FreshRSS_Feed $feed): string {
