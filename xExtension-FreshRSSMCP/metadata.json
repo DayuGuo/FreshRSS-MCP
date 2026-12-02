@@ -1,0 +1,9 @@
+{
+  "name": "FreshRSSMCP",
+  "entrypoint": "FreshRSSMCP",
+  "type": "system",
+  "author": "DayuGuo",
+  "description": "Connect ChatGPT to your FreshRSS subscriptions and unread articles with read-only access.",
+  "version": "0.1.0",
+  "url": "https://github.com/DayuGuo/FreshRSS-MCP"
+}

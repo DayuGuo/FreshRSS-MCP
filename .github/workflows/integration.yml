@@ -1,0 +1,14 @@
+name: FreshRSS integration
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  official-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: OAuth unit tests
+        run: php tests/oauth.php
+      - name: OAuth, private unread articles and Docker persistence
+        run: python3 tests/docker_integration.py

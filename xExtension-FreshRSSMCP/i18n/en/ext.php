@@ -1,0 +1,23 @@
+<?php
+return ['mcp' => [
+	'title' => 'Connect ChatGPT',
+	'endpoint' => 'MCP server URL',
+	'steps' => 'In ChatGPT on the web, open Plugins → + → Add custom MCP server. Paste this address, choose OAuth, then install the plugin and connect your account.',
+	'copy' => 'Copy address', 'copied' => 'Address copied.',
+	'check' => 'Check connection', 'wait' => 'Checking the public addresses from this browser…',
+	'check_ok' => 'This browser reached the protected endpoint and both discovery documents. Complete the account connection in ChatGPT.',
+	'check_failed' => 'Could not verify this address. Check the public base URL and installation of the discovery document:',
+	'discovery_help' => 'Install the discovery JSON in the public document root of this hostname. If FreshRSS runs under a prefix, the .well-known directory still starts at the hostname root. The full URL above must return the JSON document.',
+	'first_question' => 'Try asking ChatGPT to list your three newest unread articles with their original links.',
+	'allow_title' => 'Allow ChatGPT to read your FreshRSS?',
+	'allow_account' => 'FreshRSS account: %s',
+	'scope' => 'ChatGPT will be able to read your subscriptions, categories, unread and starred articles, and the article text saved by FreshRSS. Reading preserves the read state.',
+	'allow' => 'Allow reading', 'cancel' => 'Decline',
+	'revoke' => 'Revoke my ChatGPT access', 'revoked' => 'Your ChatGPT authorization has been revoked.',
+	'enable' => 'A named FreshRSS login and API access must be enabled by the administrator.',
+	'enable_api' => 'Ask the administrator to enable API access in FreshRSS authentication settings.',
+	'open_settings' => 'Open authentication settings',
+	'denied' => 'This action requires a signed-in FreshRSS account and a valid form submission.',
+	'expired' => 'This consent request has expired or has already been used. Start a new connection in ChatGPT.',
+	'unavailable' => 'The MCP installation is not ready. Ask the administrator to run the installer and check the configured HTTPS address and writable data directory.',
+]];
