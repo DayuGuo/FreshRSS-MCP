@@ -1,0 +1,23 @@
+<?php
+return ['mcp' => [
+	'title' => '连接 ChatGPT',
+	'endpoint' => 'MCP 服务地址',
+	'steps' => '在 ChatGPT 网页版打开 Plugins → + → Add custom MCP server，粘贴此地址，选择 OAuth，然后安装插件并连接账号。',
+	'copy' => '复制地址', 'copied' => '地址已复制。',
+	'check' => '检查连接', 'wait' => '正在从此浏览器检查公开地址…',
+	'check_ok' => '此浏览器已访问受保护的接口和两份 OAuth 发现文档。请在 ChatGPT 中继续完成账号授权。',
+	'check_failed' => '无法验证以下地址，请检查站点公开地址及发现文档的安装位置：',
+	'discovery_help' => '请管理员把发现文档放到该域名的公开文档根目录。即使 FreshRSS 安装在子目录，.well-known 仍从域名根路径开始。上方完整地址应能直接返回 JSON 文档。',
+	'first_question' => '连接后可以问 ChatGPT「列出我最近三篇未读文章，附原文链接」。',
+	'allow_title' => '允许 ChatGPT 读取你的 FreshRSS 吗？',
+	'allow_account' => '当前 FreshRSS 账号为 %s。',
+	'scope' => 'ChatGPT 可以读取你的订阅、分类、未读和星标文章，以及 FreshRSS 保存的正文。读取会保留文章原有的已读状态。',
+	'allow' => '允许读取', 'cancel' => '拒绝',
+	'revoke' => '撤销我的 ChatGPT 授权', 'revoked' => '你的 ChatGPT 授权已撤销。',
+	'enable' => '请管理员启用 FreshRSS 账号登录和 API 访问。',
+	'enable_api' => '请管理员在 FreshRSS 身份验证设置中开启 API 访问。',
+	'open_settings' => '打开身份验证设置',
+	'denied' => '此操作需要登录 FreshRSS 并提交有效表单。',
+	'expired' => '授权请求已过期或已使用。请回到 ChatGPT 重新连接。',
+	'unavailable' => 'MCP 安装尚未就绪。请管理员运行安装器，检查公开 HTTPS 地址和数据目录的写入权限。',
+]];

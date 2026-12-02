@@ -1,0 +1,169 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/../xExtension-FreshRSSMCP/lib/OAuth.php';
+
+use FreshRSSMCP\OAuth;
+use FreshRSSMCP\OAuthError;
+
+function check(bool $value, string $label): void {
+	if (!$value) {
+		throw new RuntimeException($label);
+	}
+}
+
+function expectError(string $expected, callable $action): void {
+	try {
+		$action();
+	} catch (OAuthError $error) {
+		check($error->error === $expected, 'Unexpected error: ' . $error->error);
+		return;
+	}
+	throw new RuntimeException('Expected ' . $expected);
+}
+
+$worker = ($argv[1] ?? '') === '--race-worker';
+$storage = $worker ? $argv[2] : sys_get_temp_dir() . '/freshrss-mcp-oauth-test-' . bin2hex(random_bytes(8));
+define('USERS_PATH', $storage . '-users');
+if (!$worker) {
+	foreach (['Alice', 'Bob'] as $user) {
+		mkdir(USERS_PATH . '/' . $user, 0700, true);
+		touch(USERS_PATH . '/' . $user . '/config.php');
+	}
+}
+$issuer = 'https://news.example/rss/api/misc.php/ChatGPTReader/oauth';
+$resource = 'https://news.example/rss/api/misc.php/ChatGPTReader';
+$redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
+$document = static fn(): array => [
+	'client_id' => OAuth::CLIENT_ID,
+	'redirect_uris' => [$redirect],
+	'token_endpoint_auth_method' => 'private_key_jwt',
+	'token_endpoint_auth_methods_supported' => ['none', 'private_key_jwt'],
+];
+$service = new OAuth($storage, $issuer, $resource, in_array('--live-client', $argv, true) ? null : $document);
+$verifier = str_repeat('p', 64);
+$request = [
+	'client_id' => OAuth::CLIENT_ID, 'redirect_uri' => $redirect, 'response_type' => 'code',
+	'scope' => 'offline_access freshrss.read', 'resource' => $resource,
+	'code_challenge_method' => 'S256', 'code_challenge' => rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '='),
+	'state' => 'with + %2F',
+];
+
+$create = function (string $name, array $overrides = []) use ($service, $request, $verifier, $resource, $redirect, $issuer): array {
+	$approved = $service->approve($service->validateAuthorization(array_replace($request, $overrides)), $name);
+	check(str_starts_with($approved, $redirect . '?'), 'Exact approved callback');
+	parse_str((string)parse_url($approved, PHP_URL_QUERY), $fields);
+	check($fields['iss'] === $issuer && $fields['state'] === $request['state'], 'Issuer and state echoed');
+	return [
+		'grant_type' => 'authorization_code', 'client_id' => OAuth::CLIENT_ID, 'code' => $fields['code'],
+		'resource' => $resource, 'code_verifier' => $verifier, 'redirect_uri' => $redirect,
+	];
+};
+if ($worker) {
+	// This value is a synthetic test token returned only to the parent process.
+	echo $service->token($create('Alice'))['access_token'];
+	exit;
+}
+
+try {
+	$meta = $service->metadata($issuer . '/authorize', $issuer . '/token', $issuer . '/revoke');
+	check($meta['issuer'] === $issuer && $meta['token_endpoint_auth_methods_supported'] === ['none'], 'AS metadata');
+	check($service->resourceMetadata()['resource'] === $resource, 'Resource metadata');
+
+	expectError('invalid_target', fn() => $service->validateAuthorization(array_replace($request, ['resource' => 'https://other.example'])));
+	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, ['code_challenge_method' => 'plain'])));
+	expectError('invalid_client', fn() => $service->validateAuthorization(array_replace($request, ['client_id' => 'https://other.example'])));
+	expectError('invalid_scope', fn() => $service->validateAuthorization(array_replace($request, ['scope' => 'freshrss.write'])));
+	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, ['redirect_uri' => $redirect . '/unregistered'])));
+	check($service->errorRedirect(array_replace($request, ['redirect_uri' => 'https://other.example']), new OAuthError('invalid_request', 'Bad')) === null, 'Unverified redirect');
+
+	check(str_contains($service->deny($request), 'error=access_denied'), 'Deny returns OAuth error');
+	$command = [PHP_BINARY];
+	if (str_contains(strtolower(basename(PHP_BINARY)), 'frankenphp')) {
+		$command[] = 'php-cli';
+	}
+	array_push($command, __FILE__, '--race-worker', $storage);
+	$workers = [];
+	for ($i = 0; $i < 4; ++$i) {
+		$process = proc_open($command, [1 => ['pipe', 'w']], $pipes);
+		check(is_resource($process), 'Start concurrent consent process');
+		$workers[] = [$process, $pipes[1]];
+	}
+	foreach ($workers as [$process, $pipe]) {
+		$access = stream_get_contents($pipe);
+		fclose($pipe);
+		check(proc_close($process) === 0 && is_string($access) && $service->userForToken($access) === 'Alice', 'Concurrent grants all survive');
+	}
+
+	$authorization = $create('Alice');
+	expectError('invalid_grant', fn() => $service->token(array_replace($authorization, ['code_verifier' => str_repeat('q', 64)])));
+	expectError('invalid_grant', fn() => $service->token(array_replace($authorization, ['redirect_uri' => $redirect . '/wrong'])));
+	expectError('invalid_client', fn() => $service->token(array_replace($authorization, ['client_secret' => 'unexpected'])));
+	$alice = $service->token($authorization);
+	check($service->userForToken($alice['access_token']) === 'Alice', 'Read for authenticated user');
+	check(isset($alice['refresh_token']), 'Offline access granted');
+	$bob = $service->token($create('Bob', ['scope' => 'freshrss.read']));
+	check($service->userForToken($bob['access_token']) === 'Bob' && !isset($bob['refresh_token']), 'Read-only grant without offline access');
+
+	$otherEndpoint = new OAuth($storage, $issuer, $resource . '/new', $document);
+	check($otherEndpoint->userForToken($alice['access_token']) === null, 'Wrong resource rejects valid token');
+	$restarted = new OAuth($storage, $issuer, $resource, fn() => throw new RuntimeException('Cached CIMD should be used'));
+	check($restarted->userForToken($alice['access_token']) === 'Alice', 'Read after restarting');
+	$restarted->validateAuthorization($request);
+	$refresh = ['client_id' => OAuth::CLIENT_ID, 'grant_type' => 'refresh_token', 'refresh_token' => $alice['refresh_token']];
+	$next = $restarted->token($refresh);
+	check($next['refresh_token'] !== $alice['refresh_token'], 'Rotate refresh');
+	expectError('invalid_grant', fn() => $service->token($refresh));
+	check($service->userForToken($next['access_token']) === null, 'Refresh replay revoked its token family');
+	check($service->userForToken($bob['access_token']) === 'Bob', 'Other user untouched');
+	$singleUse = $create('Alice');
+	$issued = $service->token($singleUse);
+	expectError('invalid_grant', fn() => $service->token($singleUse));
+	check($service->userForToken($issued['access_token']) === null, 'Code replay revoked its grant');
+	$pending = $create('Alice');
+	$issued = $service->token($create('Alice'));
+	$service->revokeUser('Alice');
+	check($service->userForToken($issued['access_token']) === null, 'Per-user revoke invalidates issued tokens');
+	expectError('invalid_grant', fn() => $service->token($pending));
+	$service->revoke(['client_id' => OAuth::CLIENT_ID, 'token' => $bob['access_token']]);
+	check($service->userForToken($bob['access_token']) === null, 'RFC 7009 revoke');
+	$beforeDeletion = $service->token($create('Alice'));
+	$pending = $create('Alice');
+	unlink(USERS_PATH . '/Alice/freshrss-mcp-subject');
+	unlink(USERS_PATH . '/Alice/config.php');
+	rmdir(USERS_PATH . '/Alice');
+	check($service->userForToken($beforeDeletion['access_token']) === null, 'Deleted FreshRSS account');
+	expectError('access_denied', fn() => $create('Alice'));
+	check(!is_dir(USERS_PATH . '/Alice'), 'OAuth never recreates a deleted account');
+	mkdir(USERS_PATH . '/Alice', 0700);
+	touch(USERS_PATH . '/Alice/config.php');
+	$replacement = $service->token($create('Alice'));
+	check($service->userForToken($replacement['access_token']) === 'Alice', 'Replacement account can grant access');
+	check($service->userForToken($beforeDeletion['access_token']) === null, 'Replacement username rejects old user access tokens');
+	expectError('invalid_grant', fn() => $service->token($pending));
+	expectError('invalid_grant', fn() => $service->token(array_replace($refresh, ['refresh_token' => $beforeDeletion['refresh_token']])));
+	$expired = $create('Bob');
+	$stored = json_decode(file_get_contents($storage . '/oauth.json'), true, 32, JSON_THROW_ON_ERROR);
+	$stored['codes'][hash('sha256', $expired['code'])]['expires'] = time() - 1;
+	$stored['access'][hash('sha256', $replacement['access_token'])]['expires'] = time() - 1;
+	file_put_contents($storage . '/oauth.json', json_encode($stored, JSON_THROW_ON_ERROR));
+	check($service->userForToken($replacement['access_token']) === null, 'Expired access token rejected');
+	expectError('invalid_grant', fn() => $service->token($expired));
+	$disk = file_get_contents($storage . '/oauth.json');
+	check(is_string($disk) && !str_contains($disk, $alice['access_token']) && !str_contains($disk, $alice['refresh_token']) && !str_contains($disk, $authorization['code']), 'Credentials absent from disk');
+	echo "OAuth authorization, concurrent grants, callback, expiry, rotation, replay, revocation and account lifecycle passed.\n";
+} finally {
+	foreach (glob($storage . '/*') ?: [] as $file) {
+		unlink($file);
+	}
+	if (is_dir($storage)) {
+		rmdir($storage);
+	}
+	foreach (glob(USERS_PATH . '/*') ?: [] as $dir) {
+		foreach (glob($dir . '/*') ?: [] as $file) {
+			unlink($file);
+		}
+		rmdir($dir);
+	}
+	rmdir(USERS_PATH);
+}
