@@ -103,7 +103,7 @@ try {
 	check($service->userForToken($alice['access_token']) === 'Alice', 'Read for authenticated user');
 	check(isset($alice['refresh_token']), 'Offline access granted');
 	$bob = $service->token($create('Bob', ['scope' => 'freshrss.read']));
-	check($service->userForToken($bob['access_token']) === 'Bob' && !isset($bob['refresh_token']), 'Read-only grant without offline access');
+	check($bob['scope'] === OAuth::READ && $service->userForToken($bob['access_token']) === 'Bob' && !isset($bob['refresh_token']), 'Read-only grant without offline access');
 
 	$otherEndpoint = new OAuth($storage, $issuer, $resource . '/new', $document);
 	check($otherEndpoint->userForToken($alice['access_token']) === null, 'Wrong resource rejects valid token');
@@ -111,10 +111,16 @@ try {
 	check($restarted->userForToken($alice['access_token']) === 'Alice', 'Read after restarting');
 	$restarted->validateAuthorization($request);
 	$refresh = ['client_id' => OAuth::CLIENT_ID, 'grant_type' => 'refresh_token', 'refresh_token' => $alice['refresh_token']];
-	$next = $restarted->token($refresh);
-	check($next['refresh_token'] !== $alice['refresh_token'], 'Rotate refresh');
+	$narrow = $restarted->token($refresh + ['scope' => OAuth::READ]);
+	check($narrow['scope'] === OAuth::READ && $service->userForToken($narrow['access_token']) === 'Alice', 'Narrow the scope of this access token');
+	check(isset($narrow['refresh_token']) && $narrow['refresh_token'] !== $alice['refresh_token'], 'Narrowed access still rotates the offline grant');
+	$next = $service->token(array_replace($refresh, ['refresh_token' => $narrow['refresh_token']]));
+	check($next['scope'] === $alice['scope'] && $next['refresh_token'] !== $narrow['refresh_token'], 'Omitting scope uses the original grant on later refresh');
+	$explicit = $service->token(array_replace($refresh, ['refresh_token' => $next['refresh_token'], 'scope' => $alice['scope']]));
+	check($explicit['scope'] === $alice['scope'] && isset($explicit['refresh_token']), 'Original scope remains available explicitly');
 	expectError('invalid_grant', fn() => $service->token($refresh));
 	check($service->userForToken($next['access_token']) === null, 'Refresh replay revoked its token family');
+	check($service->userForToken($narrow['access_token']) === null && $service->userForToken($explicit['access_token']) === null, 'Revocation covers every access token in the downscoped and renewed grant');
 	check($service->userForToken($bob['access_token']) === 'Bob', 'Other user untouched');
 	$singleUse = $create('Alice');
 	$issued = $service->token($singleUse);
@@ -143,10 +149,14 @@ try {
 	expectError('invalid_grant', fn() => $service->token($pending));
 	expectError('invalid_grant', fn() => $service->token(array_replace($refresh, ['refresh_token' => $beforeDeletion['refresh_token']])));
 	$expired = $create('Bob');
+	$oldRecord = $service->token($create('Bob', ['scope' => OAuth::READ]));
+	// v0.1.0 kept the access token's scope on its grant.
 	$stored = json_decode(file_get_contents($storage . '/oauth.json'), true, 32, JSON_THROW_ON_ERROR);
+	unset($stored['access'][hash('sha256', $oldRecord['access_token'])]['scope']);
 	$stored['codes'][hash('sha256', $expired['code'])]['expires'] = time() - 1;
 	$stored['access'][hash('sha256', $replacement['access_token'])]['expires'] = time() - 1;
 	file_put_contents($storage . '/oauth.json', json_encode($stored, JSON_THROW_ON_ERROR));
+	check($service->userForToken($oldRecord['access_token']) === 'Bob', 'Pre-upgrade access token retains its approved scope');
 	check($service->userForToken($replacement['access_token']) === null, 'Expired access token rejected');
 	expectError('invalid_grant', fn() => $service->token($expired));
 	$disk = file_get_contents($storage . '/oauth.json');

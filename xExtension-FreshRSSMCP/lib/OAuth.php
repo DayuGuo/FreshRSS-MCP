@@ -156,7 +156,7 @@ final class OAuth {
 				'user' => $code['user'], 'subject' => $code['subject'], 'scope' => $code['scope'], 'issuer' => $this->issuer, 'resource' => $this->resource,
 				'expires' => time() + ($offline ? self::GRANT_TTL : self::ACCESS_TTL),
 			];
-			return $this->issueTokens($db, $family, $offline);
+			return $this->issueTokens($db, $family, $code['scope'], $offline);
 		});
 		if ($result instanceof OAuthError) {
 			throw $result;
@@ -182,14 +182,12 @@ final class OAuth {
 				unset($db['grants'][$family]);
 				return self::invalidGrant();
 			}
-			if ($scope !== null) {
-				if (array_diff(explode(' ', $scope), explode(' ', $grant['scope']))) {
-					return new OAuthError('invalid_scope', 'A refresh cannot expand the approved scope.');
-				}
-				$db['grants'][$family]['scope'] = $scope;
+			if ($scope !== null && array_diff(explode(' ', $scope), explode(' ', $grant['scope']))) {
+				return new OAuthError('invalid_scope', 'A refresh cannot expand the approved scope.');
 			}
 			$db['refresh'][$hash]['used'] = true;
-			return $this->issueTokens($db, $family, str_contains($db['grants'][$family]['scope'], 'offline_access'));
+			// RFC 6749 section 6: a replacement refresh token keeps the original grant's scope.
+			return $this->issueTokens($db, $family, $scope ?? $grant['scope'], issueRefresh: true);
 		});
 		if ($result instanceof OAuthError) {
 			throw $result;
@@ -197,13 +195,13 @@ final class OAuth {
 		return $result;
 	}
 
-	private function issueTokens(array &$db, string $family, bool $offline): array {
+	private function issueTokens(array &$db, string $family, string $accessScope, bool $issueRefresh): array {
 		$grant = $db['grants'][$family];
 		$access = self::randomToken();
 		$ttl = min(self::ACCESS_TTL, max(0, $grant['expires'] - time()));
-		$db['access'][self::digest($access)] = ['grant' => $family, 'expires' => time() + $ttl];
-		$result = ['access_token' => $access, 'token_type' => 'Bearer', 'expires_in' => $ttl, 'scope' => $grant['scope']];
-		if ($offline) {
+		$db['access'][self::digest($access)] = ['grant' => $family, 'expires' => time() + $ttl, 'scope' => $accessScope];
+		$result = ['access_token' => $access, 'token_type' => 'Bearer', 'expires_in' => $ttl, 'scope' => $accessScope];
+		if ($issueRefresh) {
 			$refresh = self::randomToken();
 			$db['refresh'][self::digest($refresh)] = ['grant' => $family, 'used' => false];
 			$result['refresh_token'] = $refresh;
@@ -218,7 +216,8 @@ final class OAuth {
 		return $this->state(false, function (array $db) use ($opaque): ?string {
 			$access = $db['access'][self::digest($opaque)] ?? null;
 			$grant = $db['grants'][$access['grant'] ?? ''] ?? null;
-			if (!$grant || $access['expires'] <= time() || $grant['expires'] <= time() || !$this->activeAccount($grant)) {
+			if (!$grant || $access['expires'] <= time() || $grant['expires'] <= time() || !$this->activeAccount($grant)
+					|| !in_array(self::READ, explode(' ', $access['scope'] ?? $grant['scope']), true)) {
 				return null;
 			}
 			return $grant['user'];

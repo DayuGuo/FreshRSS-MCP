@@ -26,6 +26,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from reader import reader_checks, reader_rows
+
 
 PROJECT = Path(__file__).resolve().parents[1]
 CLIENT = "https://chatgpt.com/oauth/client.json"
@@ -127,6 +129,8 @@ def login(http, page, html, password):
 
 
 def fixture_rows(owner, entry_id):
+    if owner == "Alice":
+        yield from reader_rows()
     insert_feed = (
         "INSERT INTO feed(id,category,url,name,cache_nbEntries,cache_nbUnreads) VALUES(11,1,?,?,2,1)"
     )
@@ -271,7 +275,8 @@ def exercise(base, http, browser, password, get_read_state, article_id, foreign_
         }
     )
     auth = meta["authorization_endpoint"]
-    url = auth + ("&" if "?" in auth else "?") + qs
+    assert not urllib.parse.urlsplit(auth).query, "OAuth clients must be able to append their query to the advertised endpoint"
+    url = auth + "?" + qs
     page, _, html = browser.request(url)
     page, _, html = login(browser, page, html, password)
     action, fields = Forms(html).containing("pending")
@@ -295,6 +300,9 @@ def exercise(base, http, browser, password, get_read_state, article_id, foreign_
         json.loads(http.request(endpoint, message=init, token=access)[2])["result"]["protocolVersion"]
         == "2025-11-25"
     )
+    for offered, negotiated in (("2025-06-18", "2025-06-18"), ("2025-03-26", "2025-11-25")):
+        request = {**init, "params": {**init["params"], "protocolVersion": offered}}
+        assert json.loads(http.request(endpoint, message=request, token=access)[2])["result"]["protocolVersion"] == negotiated
 
     def rpc(method, params=None):
         message = {"jsonrpc": "2.0", "method": method, "id": 3, "params": params or {}}
@@ -314,6 +322,7 @@ def exercise(base, http, browser, password, get_read_state, article_id, foreign_
     inaccessible = call("fetch", {"id": str(foreign_id)})
     assert inaccessible.get("isError") is True and "Bob unread fixture" not in json.dumps(inaccessible)
     assert get_read_state() == 0
+    reader_checks(call)
     if recreate is not None:
         recreate()
         assert json.loads(http.request(discovery)[2]) == meta

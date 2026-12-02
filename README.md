@@ -7,7 +7,7 @@
 需要 FreshRSS 1.31.x、PHP 8.2+ 和一个 ChatGPT 可以访问的 HTTPS 站点。使用官方 Docker 镜像时，容器内已经有 PHP。实例需使用具名账号登录，并允许 API 访问。
 
 ```sh
-git clone https://github.com/DayuGuo/FreshRSS-MCP.git
+git clone --branch v0.1.1 --depth 1 https://github.com/DayuGuo/FreshRSS-MCP.git
 cd FreshRSS-MCP
 ```
 
@@ -51,6 +51,13 @@ php install.php --freshrss=/var/www/FreshRSS --url=https://example.org/rss --web
 
 **Docker 更新。** 扩展和授权分别保存在 FreshRSS 的 `extensions` 和 `data` 持久卷。默认镜像的 `p/.well-known` 位于容器可写层，重启时保留，删除并重建容器后需再运行同一条安装命令以恢复公开 JSON。也可以将这一份 JSON 单独持久挂载到安装器显示的位置。已有授权保留在原数据卷，并绑定原来的公开基址。
 
+**从 v0.1.0 升级。** 在原项目目录运行以下两行，再执行原来的 Docker 或 PHP 安装命令。安装器会识别旧版生成的发现文档，更新其中的授权地址。如果你将发现文件单独以只读方式挂载，请同步更新挂载源。更换公开基址后，请在 ChatGPT 中使用新地址重新连接。
+
+```sh
+git fetch origin tag v0.1.1
+git switch --detach v0.1.1
+```
+
 ## 可以读取什么
 
 | 工具 | 用途 |
@@ -61,11 +68,12 @@ php install.php --freshrss=/var/www/FreshRSS --url=https://example.org/rss --web
 
 ## 实现和验证范围
 
-扩展使用 Streamable HTTP、OAuth 授权码和 PKCE S256，识别 ChatGPT 官方公布的客户端身份。MCP 支持 `2025-11-25`、`2025-06-18` 与 `2025-03-26` 的 `initialize` 握手。首版的 OAuth 是面向这个只读客户端的 PHP 实现。访问令牌有效期为一小时。授权可撤销，刷新令牌按次轮换，私有状态保存在 FreshRSS 数据目录中。
+扩展使用 Streamable HTTP、OAuth 授权码和 PKCE S256，识别 ChatGPT 官方公布的客户端身份。MCP 支持 `2025-11-25` 和 `2025-06-18` 的 `initialize` 握手。OAuth 是面向这个只读客户端的 PHP 实现。访问令牌有效期为一小时。授权可撤销，刷新令牌按次轮换，私有状态保存在 FreshRSS 数据目录中。
 
 集成测试安装实际 FreshRSS，用两个隔离账号验证网页登录、同意、OAuth 回调和令牌交换、读取未读正文、跨账号隔离及撤销。测试客户端接收 ChatGPT 回调参数而不把测试授权码发送给 ChatGPT；**在自己的站点完成第 4 步，才算验收真实 ChatGPT 网页客户端**。Docker 测试及运行结果见 [GitHub Actions](https://github.com/DayuGuo/FreshRSS-MCP/actions/workflows/integration.yml)。
 
 ```sh
 php tests/oauth.php
+python3 tests/installer.py
 python3 tests/docker_integration.py
 ```
