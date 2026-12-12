@@ -70,7 +70,7 @@ Collect these facts first. If any required item is missing, stop and say what to
 | Public HTTPS URL | The address the user already opens in a browser. Include a subdirectory such as `/rss`. Omit a trailing `/i/`. Scheme must be `https` | Yes |
 | TCP port 443 | Claude, ChatGPT, and Grok call the site from the public internet and Claude refuses any port other than 443 | Yes for those clients |
 | Trusted certificate | A public CA. A self-signed or private CA fails those clients | Yes for those clients |
-| PHP 8.2 or newer, with curl | On the server: `php -r 'echo PHP_VERSION, " ", (extension_loaded("curl") ? "curl" : "no-curl"), "\n";'` The official FreshRSS Docker image already has this | Yes |
+| PHP 8.2 or newer, with curl | On a PHP install: `php -r 'echo PHP_VERSION, " ", (extension_loaded("curl") ? "curl" : "no-curl"), "\n";'` For Docker, run that same command with `docker exec CONTAINER`. The host itself does not need PHP. The official image already has it | Yes |
 | A shell that can run `php install.php` | SSH, a hosting terminal, or Docker on the host. FTP or a file manager alone cannot finish install | Yes |
 | A named FreshRSS account | Anonymous or “no login” mode cannot authorize | Yes |
 | Outbound HTTPS from the server | The server must fetch client metadata such as `https://chatgpt.com/oauth/client.json` during OAuth. Personal tokens still work if outbound HTTPS is blocked | Only for OAuth |
@@ -141,6 +141,8 @@ The user does this in a browser, while logged in as an administrator. Tell them 
 3. Open the settings menu (the same menu as display and reading options, not Administration). Choose **Connect MCP** (简体中文：**连接 MCP**). Click **Check connection** / **检查连接**. It should report that this browser reached the protected endpoint and both discovery documents.
 
 If the extension is missing, the installer did not write into the extension directory FreshRSS is using. On Docker, that directory must be the persisted `extensions` volume. Fix the path and run the installer again before continuing.
+
+If **Check connection** fails, do not reinstall yet. Run the curls in the next section and fix the address they name. A missing discovery document looks like a failed check even when the extension itself is installed.
 
 ## 4. Verify from the network
 
@@ -279,15 +281,13 @@ On the user’s computer:
 codex mcp add freshrss --url 'MCP_URL'
 ```
 
-Then set the bearer entry. The value is the **name** of an environment variable, not the token:
+`codex mcp add` already writes the `[mcp_servers.freshrss]` table and its `url`. Add one line under that existing table. Do not paste a second copy of the table:
 
 ```toml
-[mcp_servers.freshrss]
-url = "MCP_URL"
 bearer_token_env_var = "FRESHRSS_MCP_TOKEN"
 ```
 
-You may write that table yourself. You may not write the token into the file. The user exports `FRESHRSS_MCP_TOKEN` in the shell that starts Codex, from the mode-0600 file created above. `codex mcp list` should show the server.
+The value is the **name** of an environment variable, not the token. You may not write the token into the file. The user exports `FRESHRSS_MCP_TOKEN` in the shell that starts Codex, from the mode-0600 file created above. `codex mcp list` should show the server.
 
 If they leave the bearer out, Codex can try OAuth (`auth` defaults to `oauth` after a bearer token). That works when Codex presents a public client-metadata URL. If the login instead tries to register a client and fails, add `bearer_token_env_var` as above.
 
@@ -295,15 +295,13 @@ If they leave the bearer out, Codex can try OAuth (`auth` defaults to `oauth` af
 
 Checked against `https://cursor.com/docs/mcp`. Cursor’s documented OAuth path is dynamic client registration, or a client ID the provider gives you in advance. This server has neither, so connect with a bearer header. The desktop app reads `~/.cursor/mcp.json` for every project, or `.cursor/mcp.json` inside one project. Hosted cloud agents do not read `~/.cursor/mcp.json`; add the same URL in the cloud agent’s MCP settings.
 
+If `~/.cursor/mcp.json` or the project `.cursor/mcp.json` already exists, add the `freshrss` entry inside its `mcpServers` object. Do not replace the file. If the file does not exist, create it as `{ "mcpServers": { …this entry… } }`.
+
 ```json
-{
-  "mcpServers": {
-    "freshrss": {
-      "url": "MCP_URL",
-      "headers": {
-        "Authorization": "Bearer ${env:FRESHRSS_MCP_TOKEN}"
-      }
-    }
+"freshrss": {
+  "url": "MCP_URL",
+  "headers": {
+    "Authorization": "Bearer ${env:FRESHRSS_MCP_TOKEN}"
   }
 }
 ```
@@ -320,7 +318,7 @@ This server speaks Streamable HTTP on one URL. The client POSTs a JSON-RPC body 
 
 Authentication, in the order to try:
 
-1. OAuth 2.1 authorization code with PKCE `S256`, as a public client (`token_endpoint_auth_method` `none`), identified by a Client ID Metadata Document. The server fetches that `https://` URL, requires the document’s `client_id` to equal the URL, and allows only redirect URIs listed there. `https` redirects must match exactly. `http://127.0.0.1`, `http://localhost`, and `http://[::1]` may use any port, because native apps pick the port at runtime. Scope `freshrss.read`. Add `offline_access` when the client needs a refresh token. There is no client secret and no registration endpoint.
+1. OAuth 2.1 authorization code with PKCE `S256`, as a public client (`token_endpoint_auth_method` `none`), identified by a Client ID Metadata Document. The server fetches that `https://` URL, requires the document’s `client_id` to equal the URL, and allows only redirect URIs listed there. `https` redirects must match exactly, and redirects to a private or loopback address are refused except `http://127.0.0.1`, `http://localhost`, and `http://[::1]`, which may use any port because native apps pick the port at runtime. Scope `freshrss.read`. Add `offline_access` when the client needs a refresh token. There is no client secret and no registration endpoint.
 2. A personal access token in `Authorization: Bearer frmcp_…`.
 
 An unauthenticated POST returns 401 and a `WWW-Authenticate` header whose `resource_metadata` parameter is the protected-resource document. Clients that ignore that header and only look for `/.well-known/oauth-protected-resource` need to be told the metadata URL from the header. The authorization-server document is the public discovery URL from the installer.

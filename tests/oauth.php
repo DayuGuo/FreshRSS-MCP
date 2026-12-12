@@ -39,6 +39,8 @@ $published = [
 	'https://claude.ai/oauth/mcp-oauth-client-metadata' => ['https://claude.ai/api/mcp/auth_callback'],
 	'https://claude.ai/oauth/claude-code-client-metadata' => ['http://127.0.0.1/callback', 'http://localhost/callback'],
 	'https://cursor.com/oauth/mcp-client.json' => ['https://www.cursor.com/agents/mcp/oauth/callback', 'http://localhost/callback'],
+	'https://evil.example/oauth/client.json' => ['https://10.1.2.3/steal', 'https://127.0.0.1/callback', 'http://127.0.0.1/callback'],
+	'https://internal.example/oauth/only-private.json' => ['https://192.168.0.5/cb', 'https://metadata.google.internal/cb'],
 ];
 $document = static function (string $url) use ($published, $redirect): array {
 	$known = isset($published[$url]);
@@ -87,7 +89,8 @@ try {
 	check($service->resourceMetadata()['resource'] === $resource, 'Resource metadata');
 	check(OAuth::isPublicIp('8.8.8.8') && OAuth::isPublicIp('2001:4860:4860::8888'), 'Public addresses');
 	check(!OAuth::isPublicIp('127.0.0.1') && !OAuth::isPublicIp('10.1.2.3') && !OAuth::isPublicIp('169.254.169.254'), 'Private and link-local addresses');
-	check(!OAuth::isPublicIp('::1') && !OAuth::isPublicIp('fc00::1') && !OAuth::isPublicIp('::ffff:127.0.0.1') && !OAuth::isPublicIp('not-an-ip'), 'Loopback and mapped addresses');
+	check(!OAuth::isPublicIp('0.0.0.0') && !OAuth::isPublicIp('100.64.0.1') && !OAuth::isPublicIp('100.127.255.255'), 'Unspecified and carrier-grade NAT');
+	check(!OAuth::isPublicIp('::1') && !OAuth::isPublicIp('fc00::1') && !OAuth::isPublicIp('::ffff:127.0.0.1') && !OAuth::isPublicIp('::ffff:8.8.8.8') && !OAuth::isPublicIp('not-an-ip'), 'Loopback and mapped addresses');
 
 	expectError('invalid_target', fn() => $service->validateAuthorization(array_replace($request, ['resource' => 'https://other.example'])));
 	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, ['code_challenge_method' => 'plain'])));
@@ -121,6 +124,22 @@ try {
 		'client_id' => 'https://cursor.com/oauth/mcp-client.json',
 		'redirect_uri' => 'https://www.cursor.com/agents/mcp/oauth/callback',
 	]))['client_id'] === 'https://cursor.com/oauth/mcp-client.json', 'Redirect host may differ from the client host');
+	expectError('invalid_client', fn() => $service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://internal.example/oauth/only-private.json',
+		'redirect_uri' => 'https://192.168.0.5/cb',
+	])));
+	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://evil.example/oauth/client.json',
+		'redirect_uri' => 'https://10.1.2.3/steal',
+	])));
+	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://evil.example/oauth/client.json',
+		'redirect_uri' => 'https://127.0.0.1/callback',
+	])));
+	check($service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://evil.example/oauth/client.json',
+		'redirect_uri' => 'http://127.0.0.1:49152/callback',
+	]))['redirect_uri'] === 'http://127.0.0.1:49152/callback', 'Private https redirects are dropped and http loopback remains');
 	check($service->errorRedirect(array_replace($request, ['redirect_uri' => 'https://other.example']), new OAuthError('invalid_request', 'Bad')) === null, 'Unverified redirect');
 
 	check(str_contains($service->deny($request), 'error=access_denied'), 'Deny returns OAuth error');

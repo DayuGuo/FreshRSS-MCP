@@ -178,12 +178,12 @@ final class OAuth {
 		$scope = array_key_exists('scope', $post) ? self::scope($post) : null;
 		$result = $this->state(true, function (array &$db) use ($hash, $scope, $clientId) {
 			$token = $db['refresh'][$hash] ?? null;
-			$family = $token['grant'] ?? null;
-			$grant = $db['grants'][$family] ?? null;
-			if (!$grant || !$this->activeAccount($grant) || ($grant['client_id'] ?? self::CLIENT_ID) !== $clientId) {
+			$family = is_array($token) ? ($token['grant'] ?? null) : null;
+			$grant = is_string($family) ? ($db['grants'][$family] ?? null) : null;
+			if (!is_array($token) || !is_array($grant) || !$this->activeAccount($grant) || ($grant['client_id'] ?? self::CLIENT_ID) !== $clientId) {
 				return self::invalidGrant();
 			}
-			if ($token['used']) {
+			if (($token['used'] ?? false) === true) {
 				// A reused rotating refresh token invalidates every token in this grant.
 				unset($db['grants'][$family]);
 				return self::invalidGrant();
@@ -249,8 +249,8 @@ final class OAuth {
 				return null;
 			}
 			return $this->state(false, function (array $db) use ($opaque): ?string {
-				$record = $db['personal'][self::digest($opaque)] ?? null;
-				if (!is_array($record) || ($record['expires'] ?? 0) <= time() || !$this->activeAccount($record)
+				$record = $this->personalRecord($db, $opaque);
+				if ($record === null || ($record['expires'] ?? 0) <= time() || !$this->activeAccount($record)
 					|| !in_array(self::READ, explode(' ', (string)($record['scope'] ?? '')), true)) {
 					return null;
 				}
@@ -262,8 +262,11 @@ final class OAuth {
 		}
 		return $this->state(false, function (array $db) use ($opaque): ?string {
 			$access = $db['access'][self::digest($opaque)] ?? null;
+			if (!is_array($access)) {
+				return null;
+			}
 			$grant = $db['grants'][$access['grant'] ?? ''] ?? null;
-			if (!$grant || $access['expires'] <= time() || $grant['expires'] <= time() || !$this->activeAccount($grant)
+			if (!is_array($grant) || $access['expires'] <= time() || $grant['expires'] <= time() || !$this->activeAccount($grant)
 					|| !in_array(self::READ, explode(' ', $access['scope'] ?? $grant['scope']), true)) {
 				return null;
 			}
@@ -273,14 +276,22 @@ final class OAuth {
 
 	public function revoke(array $post): void {
 		$this->requirePublicClient($post);
-		$hash = self::digest(self::field($post, 'token'));
-		$this->state(true, function (array &$db) use ($hash): void {
-			$family = $db['access'][$hash]['grant'] ?? $db['refresh'][$hash]['grant'] ?? null;
-			if ($family !== null && isset($db['grants'][$family]) && $this->matchesSite($db['grants'][$family])) {
+		$token = self::field($post, 'token');
+		$this->state(true, function (array &$db) use ($token): void {
+			$hash = self::digest($token);
+			$access = $db['access'][$hash] ?? null;
+			$refresh = $db['refresh'][$hash] ?? null;
+			$family = (is_array($access) ? ($access['grant'] ?? null) : null) ?? (is_array($refresh) ? ($refresh['grant'] ?? null) : null);
+			if (is_string($family) && isset($db['grants'][$family]) && is_array($db['grants'][$family]) && $this->matchesSite($db['grants'][$family])) {
 				unset($db['grants'][$family]);
 			}
-			if (isset($db['personal'][$hash]) && is_array($db['personal'][$hash]) && $this->matchesSite($db['personal'][$hash])) {
-				unset($db['personal'][$hash]);
+			$personal = $this->personalRecord($db, $token);
+			if ($personal !== null && $this->matchesSite($personal)) {
+				foreach ($db['personal'] as $key => $record) {
+					if ($record === $personal) {
+						unset($db['personal'][$key]);
+					}
+				}
 			}
 		});
 	}
@@ -386,8 +397,21 @@ final class OAuth {
 	}
 
 	public static function isPublicIp(string $ip): bool {
-		if (str_starts_with(strtolower($ip), '::ffff:')) {
+		$packed = @inet_pton($ip);
+		if ($packed === false) {
 			return false;
+		}
+		// Reject every IPv4-mapped form. filter_var treats ::ffff:10.0.0.1 as a public IPv6 address.
+		if (strlen($packed) === 16 && str_starts_with($packed, str_repeat("\0", 10) . "\xff\xff")) {
+			return false;
+		}
+		if (strlen($packed) === 4) {
+			$n = unpack('N', $packed);
+			$addr = $n[1] ?? 0;
+			// RFC 6598 shared address space is not globally routable.
+			if ($addr >= 0x64400000 && $addr <= 0x647FFFFF) {
+				return false;
+			}
 		}
 		return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
 	}
@@ -451,15 +475,22 @@ final class OAuth {
 
 	private function acceptableRedirect(string $uri): bool {
 		$parts = parse_url($uri);
-		if (!is_array($parts) || isset($parts['user']) || isset($parts['pass'])) {
+		if (!is_array($parts) || isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])) {
 			return false;
 		}
 		$scheme = strtolower((string)($parts['scheme'] ?? ''));
 		$host = strtolower((string)($parts['host'] ?? ''));
-		if ($scheme === 'https' && $host !== '') {
-			return true;
+		if ($host === '' || preg_match('/\.(?:local|localhost|internal|invalid|home|lan|localdomain|arpa)$/D', $host)) {
+			return false;
 		}
-		return $scheme === 'http' && self::isLoopbackHost($host);
+		// Native apps use http loopback. Do not send the code to https://127.0.0.1 or a private address.
+		if (self::isLoopbackHost($host)) {
+			return $scheme === 'http';
+		}
+		if (filter_var($host, FILTER_VALIDATE_IP)) {
+			return $scheme === 'https' && self::isPublicIp($host);
+		}
+		return $scheme === 'https';
 	}
 
 	private function redirectMatches(string $redirect, array $allowed): bool {
@@ -540,10 +571,33 @@ final class OAuth {
 		curl_setopt_array($ch, $options);
 		$ok = curl_exec($ch);
 		$status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+		$connected = curl_getinfo($ch, CURLINFO_PRIMARY_IP);
+		if (is_string($connected) && $connected !== '' && !self::isPublicIp($connected)) {
+			throw new OAuthError('invalid_client', 'The client metadata host did not connect to a public address.');
+		}
 		if ($ok === false || $status !== 200 || !is_array($doc = json_decode($body, true, 16))) {
 			throw $error;
 		}
 		return $doc;
+	}
+
+	/** Compare the token hash in constant time. JSON may store an all-digit hash as an integer key. */
+	private function personalRecord(array $db, string $opaque): ?array {
+		$digest = self::digest($opaque);
+		$records = $db['personal'] ?? [];
+		if (!is_array($records) || $records === []) {
+			hash_equals($digest, str_repeat('0', 64));
+			return null;
+		}
+		$found = null;
+		foreach ($records as $hash => $record) {
+			$hash = (string)$hash;
+			$compare = strlen($hash) === 64 ? $hash : str_repeat('0', 64);
+			if (hash_equals($compare, $digest) && strlen($hash) === 64 && is_array($record)) {
+				$found = $record;
+			}
+		}
+		return $found;
 	}
 
 	private function pinPublicAddress(string $host): string {
@@ -554,22 +608,38 @@ final class OAuth {
 		if ($records === false || $records === []) {
 			throw new OAuthError('temporarily_unavailable', 'Cannot resolve the client metadata host.', 503);
 		}
-		$ipv6 = null;
+		$v4 = null;
+		$v6 = null;
+		$saw = false;
 		foreach ($records as $record) {
 			if (!is_array($record)) {
 				continue;
 			}
-			$ip = $record['ip'] ?? '';
-			if (is_string($ip) && $ip !== '' && self::isPublicIp($ip)) {
-				return $ip;
-			}
-			$v6 = $record['ipv6'] ?? '';
-			if ($ipv6 === null && is_string($v6) && $v6 !== '' && self::isPublicIp($v6)) {
-				$ipv6 = '[' . $v6 . ']';
+			foreach (['ip' => false, 'ipv6' => true] as $field => $isV6) {
+				$ip = $record[$field] ?? '';
+				if (!is_string($ip) || $ip === '') {
+					continue;
+				}
+				$saw = true;
+				// One private address is enough to refuse the name. Do not connect to the public one instead.
+				if (!self::isPublicIp($ip)) {
+					throw new OAuthError('invalid_client', 'The client metadata host does not resolve to a public address.');
+				}
+				if ($isV6) {
+					$v6 ??= '[' . $ip . ']';
+				} else {
+					$v4 ??= $ip;
+				}
 			}
 		}
-		if ($ipv6 !== null) {
-			return $ipv6;
+		if ($v4 !== null) {
+			return $v4;
+		}
+		if ($v6 !== null) {
+			return $v6;
+		}
+		if (!$saw) {
+			throw new OAuthError('temporarily_unavailable', 'Cannot resolve the client metadata host.', 503);
 		}
 		throw new OAuthError('invalid_client', 'The client metadata host does not resolve to a public address.');
 	}
