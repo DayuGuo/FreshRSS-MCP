@@ -195,7 +195,7 @@ try {
 	if (is_dir($backup)) { removeTree($backup); }
 	echo "Installed FreshRSS-MCP in $dest\nOAuth discovery file: $discoveryFile\n";
 	echo "Public discovery URL: {$site->discoveryUrl}\nMCP URL: {$site->resource}\n";
-	echo "In FreshRSS enable API access and the FreshRSSMCP system extension. Then open Settings → ChatGPT / MCP to check the connection.\n";
+	echo "In FreshRSS enable API access and the FreshRSSMCP system extension. Then open the settings menu → Connect MCP to check the connection.\n";
 } catch (Throwable $error) {
 	fwrite(STDERR, "Installation failed: " . $error->getMessage() . "\n");
 	exit(1);

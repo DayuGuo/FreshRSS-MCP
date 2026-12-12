@@ -1,3 +1,5 @@
+> 现行安装与连接步骤在仓库根目录的 [SKILL.md](SKILL.md)。下文是 2026-12-02 的设计草案；其中只写 ChatGPT 的安装界面已被 SKILL.md 取代。
+
 # FreshRSS MCP for ChatGPT 网页版
 
 设计草案 · 2026-12-02
