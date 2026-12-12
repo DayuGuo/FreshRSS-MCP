@@ -12,7 +12,7 @@ final class OAuthError extends RuntimeException {
 	}
 }
 
-/** OAuth for one known public client and one read-only FreshRSS resource. */
+/** Public CIMD clients, personal bearer tokens, and one read-only FreshRSS resource. */
 final class OAuth {
 	public const CLIENT_ID = 'https://chatgpt.com/oauth/client.json';
 	public const READ = 'freshrss.read';
@@ -65,7 +65,7 @@ final class OAuth {
 			throw new OAuthError('invalid_request', 'An S256 PKCE challenge is required.');
 		}
 		$request = [
-			'response_type' => 'code', 'client_id' => self::CLIENT_ID, 'redirect_uri' => $redirect,
+			'response_type' => 'code', 'client_id' => self::field($query, 'client_id'), 'redirect_uri' => $redirect,
 			'resource' => $this->resource, 'scope' => self::scope($query),
 			'code_challenge' => $challenge, 'code_challenge_method' => 'S256',
 		];
@@ -87,7 +87,8 @@ final class OAuth {
 				throw new OAuthError('access_denied', 'This FreshRSS account no longer exists.', 403);
 			}
 			$db['codes'][self::digest($code)] = [
-				'user' => $freshRssUser, 'subject' => $subject, 'redirect' => $request['redirect_uri'],
+				'user' => $freshRssUser, 'subject' => $subject, 'client_id' => $request['client_id'],
+				'redirect' => $request['redirect_uri'],
 				'challenge' => $request['code_challenge'], 'scope' => $request['scope'],
 				'resource' => $this->resource, 'issuer' => $this->issuer,
 				'expires' => time() + self::CODE_TTL, 'grant' => null,
@@ -133,6 +134,7 @@ final class OAuth {
 
 	private function exchange(array $post): array {
 		$this->requireResource($post);
+		$clientId = self::field($post, 'client_id');
 		$codeHash = self::digest(self::field($post, 'code'));
 		$redirect = self::field($post, 'redirect_uri');
 		$verifier = self::field($post, 'code_verifier');
@@ -140,9 +142,11 @@ final class OAuth {
 			throw self::invalidGrant();
 		}
 		$challenge = self::base64Url(hash('sha256', $verifier, true));
-		$result = $this->state(true, function (array &$db) use ($codeHash, $redirect, $challenge) {
+		$result = $this->state(true, function (array &$db) use ($codeHash, $redirect, $challenge, $clientId) {
 			$code = $db['codes'][$codeHash] ?? null;
-			if (!$code || !$this->activeAccount($code) || $code['redirect'] !== $redirect || !hash_equals($code['challenge'], $challenge)) {
+			// Grants issued before multiple clients were accepted belong to the ChatGPT client.
+			if (!$code || !$this->activeAccount($code) || $code['redirect'] !== $redirect || !hash_equals($code['challenge'], $challenge)
+				|| ($code['client_id'] ?? self::CLIENT_ID) !== $clientId) {
 				return self::invalidGrant();
 			}
 			if ($code['grant'] !== null) {
@@ -153,7 +157,8 @@ final class OAuth {
 			$offline = in_array('offline_access', explode(' ', $code['scope']), true);
 			$db['codes'][$codeHash]['grant'] = $family;
 			$db['grants'][$family] = [
-				'user' => $code['user'], 'subject' => $code['subject'], 'scope' => $code['scope'], 'issuer' => $this->issuer, 'resource' => $this->resource,
+				'user' => $code['user'], 'subject' => $code['subject'], 'client_id' => $clientId,
+				'scope' => $code['scope'], 'issuer' => $this->issuer, 'resource' => $this->resource,
 				'expires' => time() + ($offline ? self::GRANT_TTL : self::ACCESS_TTL),
 			];
 			return $this->issueTokens($db, $family, $code['scope'], $offline);
@@ -169,12 +174,13 @@ final class OAuth {
 			$this->requireResource($post);
 		}
 		$hash = self::digest(self::field($post, 'refresh_token'));
+		$clientId = self::field($post, 'client_id');
 		$scope = array_key_exists('scope', $post) ? self::scope($post) : null;
-		$result = $this->state(true, function (array &$db) use ($hash, $scope) {
+		$result = $this->state(true, function (array &$db) use ($hash, $scope, $clientId) {
 			$token = $db['refresh'][$hash] ?? null;
 			$family = $token['grant'] ?? null;
 			$grant = $db['grants'][$family] ?? null;
-			if (!$grant || !$this->activeAccount($grant)) {
+			if (!$grant || !$this->activeAccount($grant) || ($grant['client_id'] ?? self::CLIENT_ID) !== $clientId) {
 				return self::invalidGrant();
 			}
 			if ($token['used']) {
@@ -209,7 +215,48 @@ final class OAuth {
 		return $result;
 	}
 
+	/** One long-lived read token for clients that send Authorization and do not run OAuth. Shown once by the caller. */
+	public function issuePersonalToken(string $freshRssUser): string {
+		if ($freshRssUser === '' || $freshRssUser === '_') {
+			throw new OAuthError('access_denied', 'A signed-in FreshRSS account is required.', 403);
+		}
+		$token = 'frmcp_' . self::randomToken();
+		$this->state(true, function (array &$db) use ($freshRssUser, $token): void {
+			$subject = $this->accountSubject($freshRssUser, true);
+			if ($subject === null) {
+				throw new OAuthError('access_denied', 'This FreshRSS account no longer exists.', 403);
+			}
+			if (!isset($db['personal']) || !is_array($db['personal'])) {
+				$db['personal'] = [];
+			}
+			foreach ($db['personal'] as $hash => $record) {
+				if (is_array($record) && ($record['user'] ?? '') === $freshRssUser && ($record['resource'] ?? '') === $this->resource) {
+					unset($db['personal'][$hash]);
+				}
+			}
+			$db['personal'][self::digest($token)] = [
+				'user' => $freshRssUser, 'subject' => $subject, 'scope' => self::READ,
+				'resource' => $this->resource, 'issuer' => $this->issuer,
+				'expires' => time() + self::GRANT_TTL,
+			];
+		});
+		return $token;
+	}
+
 	public function userForToken(string $opaque): ?string {
+		if (str_starts_with($opaque, 'frmcp_')) {
+			if (!preg_match('/^frmcp_[A-Za-z0-9_-]{43}$/D', $opaque)) {
+				return null;
+			}
+			return $this->state(false, function (array $db) use ($opaque): ?string {
+				$record = $db['personal'][self::digest($opaque)] ?? null;
+				if (!is_array($record) || ($record['expires'] ?? 0) <= time() || !$this->activeAccount($record)
+					|| !in_array(self::READ, explode(' ', (string)($record['scope'] ?? '')), true)) {
+					return null;
+				}
+				return $record['user'];
+			});
+		}
 		if (!preg_match('/^[A-Za-z0-9_-]{43}$/D', $opaque)) {
 			return null;
 		}
@@ -232,14 +279,20 @@ final class OAuth {
 			if ($family !== null && isset($db['grants'][$family]) && $this->matchesSite($db['grants'][$family])) {
 				unset($db['grants'][$family]);
 			}
+			if (isset($db['personal'][$hash]) && is_array($db['personal'][$hash]) && $this->matchesSite($db['personal'][$hash])) {
+				unset($db['personal'][$hash]);
+			}
 		});
 	}
 
 	public function revokeUser(string $freshRssUser): void {
 		$this->state(true, static function (array &$db) use ($freshRssUser): void {
-			foreach (['grants', 'codes'] as $bucket) {
+			foreach (['grants', 'codes', 'personal'] as $bucket) {
+				if (!isset($db[$bucket]) || !is_array($db[$bucket])) {
+					continue;
+				}
 				foreach ($db[$bucket] as $hash => $record) {
-					if ($record['user'] === $freshRssUser) {
+					if (is_array($record) && ($record['user'] ?? null) === $freshRssUser) {
 						unset($db[$bucket][$hash]);
 					}
 				}
@@ -307,50 +360,170 @@ final class OAuth {
 	}
 
 	private function requirePublicClient(array $params): void {
-		if (($params['client_id'] ?? null) !== self::CLIENT_ID || isset($params['client_secret'])
-				|| isset($params['client_assertion']) || isset($params['client_assertion_type'])) {
-			throw new OAuthError('invalid_client', 'This server accepts only the published ChatGPT PKCE public client.');
+		if (isset($params['client_secret']) || isset($params['client_assertion']) || isset($params['client_assertion_type'])) {
+			throw new OAuthError('invalid_client', 'This server only accepts a public PKCE client.');
 		}
+		$this->assertClientIdUrl(self::field($params, 'client_id'));
+	}
+
+	/** CIMD client_id: an https URL we can fetch without becoming an internal-network proxy. */
+	private function assertClientIdUrl(string $url): void {
+		if (strlen($url) > 2048 || preg_match('/[\x00-\x20\x7f#\\\\]/', $url)) {
+			throw new OAuthError('invalid_client', 'Client metadata must be an https URL.');
+		}
+		$parts = parse_url($url);
+		$host = strtolower((string)($parts['host'] ?? ''));
+		$path = (string)($parts['path'] ?? '');
+		$port = $parts['port'] ?? 443;
+		if (!is_array($parts) || strtolower((string)($parts['scheme'] ?? '')) !== 'https'
+			|| isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])
+			|| $port !== 443 || $path === '' || $path === '/'
+			|| filter_var($host, FILTER_VALIDATE_IP)
+			|| !preg_match('/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/D', $host)
+			|| preg_match('/\.(?:local|localhost|internal|invalid|home|lan|localdomain)$/D', $host)) {
+			throw new OAuthError('invalid_client', 'Client metadata must be an https URL on a public host.');
+		}
+	}
+
+	public static function isPublicIp(string $ip): bool {
+		if (str_starts_with(strtolower($ip), '::ffff:')) {
+			return false;
+		}
+		return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
 	}
 
 	private function clientRedirect(array $params): string {
 		$this->requirePublicClient($params);
+		$clientId = self::field($params, 'client_id');
 		$redirect = self::field($params, 'redirect_uri');
-		$client = $this->state(false, static fn(array $db): array => $db['client']);
-		if (($client['expires'] ?? 0) <= time()) {
-			$document = $this->fetchClientDocument ? ($this->fetchClientDocument)() : $this->downloadClient();
+		if (preg_match('/[\x00-\x20\x7f#\\\\]/', $redirect)) {
+			throw new OAuthError('invalid_request', 'Redirect URI contains a forbidden character.');
+		}
+		$redirectParts = parse_url($redirect);
+		if (is_array($redirectParts) && (isset($redirectParts['user']) || isset($redirectParts['pass']))) {
+			throw new OAuthError('invalid_request', 'Redirect URI must not contain credentials.');
+		}
+		$client = $this->state(false, static function (array $db) use ($clientId): ?array {
+			$cached = $db['clients'][$clientId] ?? null;
+			if (is_array($cached)) {
+				return $cached;
+			}
+			if ($clientId === self::CLIENT_ID && isset($db['client']['redirects']) && is_array($db['client'])) {
+				return $db['client'];
+			}
+			return null;
+		});
+		if (!is_array($client) || ($client['expires'] ?? 0) <= time()) {
+			$fetch = $this->fetchClientDocument;
+			$document = $fetch ? $fetch($clientId) : $this->downloadClient($clientId);
 			$methods = $document['token_endpoint_auth_methods_supported'] ?? [$document['token_endpoint_auth_method'] ?? ''];
 			$redirects = $document['redirect_uris'] ?? null;
-			if (($document['client_id'] ?? '') !== self::CLIENT_ID || !is_array($redirects) || !is_array($methods)
-					|| !in_array('none', $methods, true)) {
-				throw new OAuthError('invalid_client', 'ChatGPT client metadata does not authorize this public-client flow.');
+			if (($document['client_id'] ?? '') !== $clientId || !is_array($redirects) || !is_array($methods)
+				|| !in_array('none', $methods, true)) {
+				throw new OAuthError('invalid_client', 'Client metadata does not authorize this public-client flow.');
 			}
 			$allowed = [];
 			foreach ($redirects as $uri) {
-				if (is_string($uri) && strlen($uri) <= 2048 && str_starts_with($uri, 'https://chatgpt.com/')
-						&& !preg_match('/[\x00-\x20\x7f#\\\\]/', $uri)) {
-					$allowed[] = $uri;
+				if (!is_string($uri) || strlen($uri) > 2048 || preg_match('/[\x00-\x20\x7f#\\\\]/', $uri) || !$this->acceptableRedirect($uri)) {
+					continue;
 				}
+				$allowed[] = $uri;
+			}
+			if ($allowed === []) {
+				throw new OAuthError('invalid_client', 'Client metadata does not list a usable redirect URI.');
 			}
 			$client = ['redirects' => $allowed, 'expires' => time() + 300];
-			$this->state(true, static function (array &$db) use ($client): void { $db['client'] = $client; });
+			$this->state(true, static function (array &$db) use ($clientId, $client): void {
+				if (!isset($db['clients']) || !is_array($db['clients'])) {
+					$db['clients'] = [];
+				}
+				$db['clients'][$clientId] = $client;
+				if ($clientId === self::CLIENT_ID) {
+					$db['client'] = $client;
+				}
+			});
 		}
-		if (!in_array($redirect, $client['redirects'], true)) {
-			throw new OAuthError('invalid_request', 'Redirect URI does not match ChatGPT’s published client metadata.');
+		if (!$this->redirectMatches($redirect, $client['redirects'])) {
+			throw new OAuthError('invalid_request', 'Redirect URI does not match the published client metadata.');
 		}
 		return $redirect;
 	}
 
-	private function downloadClient(): array {
-		$error = new OAuthError('temporarily_unavailable', 'Cannot load ChatGPT client metadata. Check outgoing HTTPS connectivity.', 503);
-		if (!function_exists('curl_init') || !($ch = curl_init(self::CLIENT_ID))) {
+	private function acceptableRedirect(string $uri): bool {
+		$parts = parse_url($uri);
+		if (!is_array($parts) || isset($parts['user']) || isset($parts['pass'])) {
+			return false;
+		}
+		$scheme = strtolower((string)($parts['scheme'] ?? ''));
+		$host = strtolower((string)($parts['host'] ?? ''));
+		if ($scheme === 'https' && $host !== '') {
+			return true;
+		}
+		return $scheme === 'http' && self::isLoopbackHost($host);
+	}
+
+	private function redirectMatches(string $redirect, array $allowed): bool {
+		if (in_array($redirect, $allowed, true)) {
+			return true;
+		}
+		$wanted = parse_url($redirect);
+		if (!is_array($wanted) || !self::isLoopbackHost((string)($wanted['host'] ?? ''))) {
+			return false;
+		}
+		foreach ($allowed as $candidate) {
+			if (!is_string($candidate)) {
+				continue;
+			}
+			$registered = parse_url($candidate);
+			if (is_array($registered) && $this->sameLoopback($wanted, $registered)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** RFC 8252 section 7.3: a native app's loopback port is chosen at runtime. */
+	private function sameLoopback(array $wanted, array $registered): bool {
+		if (strtolower((string)($wanted['scheme'] ?? '')) !== 'http' || strtolower((string)($registered['scheme'] ?? '')) !== 'http') {
+			return false;
+		}
+		$wantedHost = strtolower((string)($wanted['host'] ?? ''));
+		$registeredHost = strtolower((string)($registered['host'] ?? ''));
+		if (!self::isLoopbackHost($wantedHost) || $wantedHost !== $registeredHost) {
+			return false;
+		}
+		$path = static fn(array $parts): string => ($parts['path'] ?? '') === '' ? '/' : (string)$parts['path'];
+		if ($path($wanted) !== $path($registered) || ($wanted['query'] ?? '') !== ($registered['query'] ?? '')) {
+			return false;
+		}
+		foreach ([$wanted, $registered] as $parts) {
+			if (isset($parts['user']) || isset($parts['pass'])) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	public static function isLoopbackHost(string $host): bool {
+		$host = strtolower($host);
+		return in_array($host, ['127.0.0.1', 'localhost', '::1', '[::1]'], true);
+	}
+
+	private function downloadClient(string $url): array {
+		$this->assertClientIdUrl($url);
+		$error = new OAuthError('temporarily_unavailable', 'Cannot load the client metadata document. Check outgoing HTTPS connectivity.', 503);
+		$host = (string)parse_url($url, PHP_URL_HOST);
+		$pinned = $this->pinPublicAddress($host);
+		if (!function_exists('curl_init') || !($ch = curl_init($url))) {
 			throw $error;
 		}
 		$body = '';
-		curl_setopt_array($ch, [
+		$options = [
 			CURLOPT_FOLLOWLOCATION => false, CURLOPT_CONNECTTIMEOUT => 3, CURLOPT_TIMEOUT => 8,
-			CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_HTTPHEADER => ['Accept: application/json'],
-			CURLOPT_USERAGENT => 'FreshRSS-MCP/1.0 (OAuth client discovery)',
+			CURLOPT_HTTPHEADER => ['Accept: application/json'],
+			CURLOPT_USERAGENT => 'FreshRSS-MCP/0.2 (OAuth client discovery)',
+			CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2,
+			CURLOPT_RESOLVE => [$host . ':443:' . $pinned],
 			CURLOPT_WRITEFUNCTION => static function ($handle, string $bytes) use (&$body): int {
 				if (strlen($body) + strlen($bytes) > 32768) {
 					return 0;
@@ -358,13 +531,47 @@ final class OAuth {
 				$body .= $bytes;
 				return strlen($bytes);
 			},
-		]);
+		];
+		if (defined('CURLOPT_PROTOCOLS_STR')) {
+			$options[CURLOPT_PROTOCOLS_STR] = 'HTTPS';
+		} elseif (defined('CURLPROTO_HTTPS')) {
+			$options[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+		}
+		curl_setopt_array($ch, $options);
 		$ok = curl_exec($ch);
 		$status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
 		if ($ok === false || $status !== 200 || !is_array($doc = json_decode($body, true, 16))) {
 			throw $error;
 		}
 		return $doc;
+	}
+
+	private function pinPublicAddress(string $host): string {
+		if (!function_exists('dns_get_record')) {
+			throw new OAuthError('temporarily_unavailable', 'Cannot resolve the client metadata host.', 503);
+		}
+		$records = @dns_get_record($host, DNS_A | DNS_AAAA);
+		if ($records === false || $records === []) {
+			throw new OAuthError('temporarily_unavailable', 'Cannot resolve the client metadata host.', 503);
+		}
+		$ipv6 = null;
+		foreach ($records as $record) {
+			if (!is_array($record)) {
+				continue;
+			}
+			$ip = $record['ip'] ?? '';
+			if (is_string($ip) && $ip !== '' && self::isPublicIp($ip)) {
+				return $ip;
+			}
+			$v6 = $record['ipv6'] ?? '';
+			if ($ipv6 === null && is_string($v6) && $v6 !== '' && self::isPublicIp($v6)) {
+				$ipv6 = '[' . $v6 . ']';
+			}
+		}
+		if ($ipv6 !== null) {
+			return $ipv6;
+		}
+		throw new OAuthError('invalid_client', 'The client metadata host does not resolve to a public address.');
 	}
 
 	private static function field(array $params, string $key, ?string $default = null): string {
@@ -448,6 +655,13 @@ final class OAuth {
 			foreach ($db[$bucket] as $hash => $record) {
 				if ($record['expires'] <= $now) {
 					unset($db[$bucket][$hash]);
+				}
+			}
+		}
+		if (isset($db['personal']) && is_array($db['personal'])) {
+			foreach ($db['personal'] as $hash => $record) {
+				if (!is_array($record) || ($record['expires'] ?? 0) <= $now) {
+					unset($db['personal'][$hash]);
 				}
 			}
 		}

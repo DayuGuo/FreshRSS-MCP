@@ -3,7 +3,7 @@
   "entrypoint": "FreshRSSMCP",
   "type": "system",
   "author": "DayuGuo",
-  "description": "Connect ChatGPT to your FreshRSS subscriptions and unread articles with read-only access.",
-  "version": "0.1.1",
+  "description": "Read your FreshRSS subscriptions and unread articles from an MCP client, with read-only access.",
+  "version": "0.2.0",
   "url": "https://github.com/DayuGuo/FreshRSS-MCP"
 }

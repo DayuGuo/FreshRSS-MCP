@@ -34,12 +34,27 @@ if (!$worker) {
 $issuer = 'https://news.example/rss/api/misc.php/ChatGPTReader/oauth';
 $resource = 'https://news.example/rss/api/misc.php/ChatGPTReader';
 $redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
-$document = static fn(): array => [
-	'client_id' => OAuth::CLIENT_ID,
-	'redirect_uris' => [$redirect],
-	'token_endpoint_auth_method' => 'private_key_jwt',
-	'token_endpoint_auth_methods_supported' => ['none', 'private_key_jwt'],
+$published = [
+	OAuth::CLIENT_ID => [$redirect],
+	'https://claude.ai/oauth/mcp-oauth-client-metadata' => ['https://claude.ai/api/mcp/auth_callback'],
+	'https://claude.ai/oauth/claude-code-client-metadata' => ['http://127.0.0.1/callback', 'http://localhost/callback'],
+	'https://cursor.com/oauth/mcp-client.json' => ['https://www.cursor.com/agents/mcp/oauth/callback', 'http://localhost/callback'],
 ];
+$document = static function (string $url) use ($published, $redirect): array {
+	$known = isset($published[$url]);
+	$doc = [
+		'client_id' => $known ? $url : OAuth::CLIENT_ID,
+		'redirect_uris' => $known ? $published[$url] : [$redirect],
+		'token_endpoint_auth_method' => 'private_key_jwt',
+		'token_endpoint_auth_methods_supported' => ['none', 'private_key_jwt'],
+	];
+	// Claude's public document publishes the singular method only.
+	if ($url === 'https://claude.ai/oauth/mcp-oauth-client-metadata') {
+		unset($doc['token_endpoint_auth_methods_supported']);
+		$doc['token_endpoint_auth_method'] = 'none';
+	}
+	return $doc;
+};
 $service = new OAuth($storage, $issuer, $resource, in_array('--live-client', $argv, true) ? null : $document);
 $verifier = str_repeat('p', 64);
 $request = [
@@ -50,13 +65,14 @@ $request = [
 ];
 
 $create = function (string $name, array $overrides = []) use ($service, $request, $verifier, $resource, $redirect, $issuer): array {
+	$expectRedirect = $overrides['redirect_uri'] ?? $redirect;
 	$approved = $service->approve($service->validateAuthorization(array_replace($request, $overrides)), $name);
-	check(str_starts_with($approved, $redirect . '?'), 'Exact approved callback');
+	check(str_starts_with($approved, $expectRedirect . '?'), 'Exact approved callback');
 	parse_str((string)parse_url($approved, PHP_URL_QUERY), $fields);
 	check($fields['iss'] === $issuer && $fields['state'] === $request['state'], 'Issuer and state echoed');
 	return [
-		'grant_type' => 'authorization_code', 'client_id' => OAuth::CLIENT_ID, 'code' => $fields['code'],
-		'resource' => $resource, 'code_verifier' => $verifier, 'redirect_uri' => $redirect,
+		'grant_type' => 'authorization_code', 'client_id' => $overrides['client_id'] ?? OAuth::CLIENT_ID, 'code' => $fields['code'],
+		'resource' => $resource, 'code_verifier' => $verifier, 'redirect_uri' => $expectRedirect,
 	];
 };
 if ($worker) {
@@ -69,12 +85,42 @@ try {
 	$meta = $service->metadata($issuer . '/authorize', $issuer . '/token', $issuer . '/revoke');
 	check($meta['issuer'] === $issuer && $meta['token_endpoint_auth_methods_supported'] === ['none'], 'AS metadata');
 	check($service->resourceMetadata()['resource'] === $resource, 'Resource metadata');
+	check(OAuth::isPublicIp('8.8.8.8') && OAuth::isPublicIp('2001:4860:4860::8888'), 'Public addresses');
+	check(!OAuth::isPublicIp('127.0.0.1') && !OAuth::isPublicIp('10.1.2.3') && !OAuth::isPublicIp('169.254.169.254'), 'Private and link-local addresses');
+	check(!OAuth::isPublicIp('::1') && !OAuth::isPublicIp('fc00::1') && !OAuth::isPublicIp('::ffff:127.0.0.1') && !OAuth::isPublicIp('not-an-ip'), 'Loopback and mapped addresses');
 
 	expectError('invalid_target', fn() => $service->validateAuthorization(array_replace($request, ['resource' => 'https://other.example'])));
 	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, ['code_challenge_method' => 'plain'])));
 	expectError('invalid_client', fn() => $service->validateAuthorization(array_replace($request, ['client_id' => 'https://other.example'])));
 	expectError('invalid_scope', fn() => $service->validateAuthorization(array_replace($request, ['scope' => 'freshrss.write'])));
 	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, ['redirect_uri' => $redirect . '/unregistered'])));
+	expectError('invalid_client', fn() => $service->validateAuthorization(array_replace($request, ['client_id' => 'https://127.0.0.1/oauth/client.json'])));
+	expectError('invalid_client', fn() => $service->validateAuthorization(array_replace($request, ['client_id' => 'http://claude.ai/oauth/mcp-oauth-client-metadata'])));
+	expectError('invalid_client', fn() => $service->validateAuthorization(array_replace($request, ['client_id' => 'https://metadata.google.internal/computeMetadata/v1'])));
+	$claude = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+	$claudeRedirect = 'https://claude.ai/api/mcp/auth_callback';
+	check($service->validateAuthorization(array_replace($request, ['client_id' => $claude, 'redirect_uri' => $claudeRedirect]))['client_id'] === $claude, 'Claude CIMD client');
+	$loop = $service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://claude.ai/oauth/claude-code-client-metadata',
+		'redirect_uri' => 'http://127.0.0.1:49152/callback',
+	]));
+	check($loop['redirect_uri'] === 'http://127.0.0.1:49152/callback', 'Loopback port is ignored');
+	check($service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://claude.ai/oauth/claude-code-client-metadata',
+		'redirect_uri' => 'http://localhost:3118/callback',
+	]))['redirect_uri'] === 'http://localhost:3118/callback', 'localhost loopback port is ignored');
+	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://claude.ai/oauth/claude-code-client-metadata',
+		'redirect_uri' => 'http://127.0.0.1:49152/steal',
+	])));
+	expectError('invalid_request', fn() => $service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://claude.ai/oauth/mcp-oauth-client-metadata',
+		'redirect_uri' => 'http://localhost:3118/callback',
+	])));
+	check($service->validateAuthorization(array_replace($request, [
+		'client_id' => 'https://cursor.com/oauth/mcp-client.json',
+		'redirect_uri' => 'https://www.cursor.com/agents/mcp/oauth/callback',
+	]))['client_id'] === 'https://cursor.com/oauth/mcp-client.json', 'Redirect host may differ from the client host');
 	check($service->errorRedirect(array_replace($request, ['redirect_uri' => 'https://other.example']), new OAuthError('invalid_request', 'Bad')) === null, 'Unverified redirect');
 
 	check(str_contains($service->deny($request), 'error=access_denied'), 'Deny returns OAuth error');
@@ -107,7 +153,9 @@ try {
 
 	$otherEndpoint = new OAuth($storage, $issuer, $resource . '/new', $document);
 	check($otherEndpoint->userForToken($alice['access_token']) === null, 'Wrong resource rejects valid token');
-	$restarted = new OAuth($storage, $issuer, $resource, fn() => throw new RuntimeException('Cached CIMD should be used'));
+	$restarted = new OAuth($storage, $issuer, $resource, static function (string $url): never {
+		throw new RuntimeException('Cached CIMD should be used');
+	});
 	check($restarted->userForToken($alice['access_token']) === 'Alice', 'Read after restarting');
 	$restarted->validateAuthorization($request);
 	$refresh = ['client_id' => OAuth::CLIENT_ID, 'grant_type' => 'refresh_token', 'refresh_token' => $alice['refresh_token']];
@@ -133,6 +181,20 @@ try {
 	expectError('invalid_grant', fn() => $service->token($pending));
 	$service->revoke(['client_id' => OAuth::CLIENT_ID, 'token' => $bob['access_token']]);
 	check($service->userForToken($bob['access_token']) === null, 'RFC 7009 revoke');
+	$claudeGrant = $create('Alice', ['client_id' => $claude, 'redirect_uri' => $claudeRedirect]);
+	expectError('invalid_grant', fn() => $service->token(array_replace($claudeGrant, ['client_id' => OAuth::CLIENT_ID])));
+	$claudeTokens = $service->token($claudeGrant);
+	check($service->userForToken($claudeTokens['access_token']) === 'Alice', 'Another public client can be approved');
+	check($service->userForToken('frmcp_' . str_repeat('a', 43)) === null, 'Unknown personal token');
+	$pat = $service->issuePersonalToken('Alice');
+	check(str_starts_with($pat, 'frmcp_') && $service->userForToken($pat) === 'Alice', 'Personal token');
+	$replaced = $service->issuePersonalToken('Alice');
+	check($pat !== $replaced && $service->userForToken($pat) === null && $service->userForToken($replaced) === 'Alice', 'Personal token rotation');
+	check($otherEndpoint->userForToken($replaced) === null, 'Personal token is bound to the resource');
+	$service->revoke(['client_id' => OAuth::CLIENT_ID, 'token' => $replaced]);
+	check($service->userForToken($replaced) === null, 'RFC 7009 revokes a personal token');
+	$personalDisk = file_get_contents($storage . '/oauth.json');
+	check(is_string($personalDisk) && !str_contains($personalDisk, $pat) && !str_contains($personalDisk, $replaced), 'Personal tokens absent from disk');
 	$beforeDeletion = $service->token($create('Alice'));
 	$pending = $create('Alice');
 	unlink(USERS_PATH . '/Alice/freshrss-mcp-subject');

@@ -29,6 +29,15 @@ $escape = static fn (string $value): string => htmlspecialchars($value, ENT_QUOT
 		data-failed="<?= _t('ext.mcp.check_failed') ?>" data-discovery-help="<?= _t('ext.mcp.discovery_help') ?>"><?= _t('ext.mcp.check') ?></button>
 	<p id="mcp-status" role="status" aria-live="polite"></p>
 	<p><?= _t('ext.mcp.first_question') ?></p>
+	<?php if ($this->mcpToken !== ''): ?>
+	<p role="status"><?= _t('ext.mcp.token_once') ?></p>
+	<input class="w100" id="mcp-token" type="text" readonly autocomplete="off" spellcheck="false" value="<?= $escape($this->mcpToken) ?>" />
+	<?php endif; ?>
+	<p><?= _t('ext.mcp.token_help') ?></p>
+	<form method="post" action="<?= _url('mcpReader', 'token') ?>">
+		<input type="hidden" name="_csrf" value="<?= FreshRSS_Auth::csrfToken() ?>" />
+		<button type="submit" class="btn"><?= _t('ext.mcp.token_create') ?></button>
+	</form>
 	<?php } catch (Exception $error) { ?>
 	<p role="alert"><?= _t('ext.mcp.unavailable') ?></p>
 	<?php } ?>

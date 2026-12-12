@@ -2,15 +2,21 @@
 declare(strict_types=1);
 
 use FreshRSSMCP\Endpoint;
+use FreshRSSMCP\OAuth;
 use FreshRSSMCP\OAuthError;
 
 final class FreshRSSMCP_View extends FreshRSS_View {
 	public string $mcpPending = '';
 	public string $mcpError = '';
+	public string $mcpToken = '';
+	public string $mcpClient = '';
+	public string $mcpRedirect = '';
+	public bool $mcpLoopback = false;
 }
 
 final class FreshExtension_mcpReader_Controller extends FreshRSS_ActionController {
 	private const PENDING = 'freshrss_mcp_pending';
+	private const TOKEN_FLASH = 'freshrss_mcp_token';
 
 	public function __construct() {
 		parent::__construct(FreshRSSMCP_View::class);
@@ -26,7 +32,31 @@ final class FreshExtension_mcpReader_Controller extends FreshRSS_ActionControlle
 	}
 
 	public function accountAction(): void {
-		$this->requireLogin(['c' => 'mcpReader', 'a' => 'account']);
+		if (!$this->requireLogin(['c' => 'mcpReader', 'a' => 'account'])) {
+			return;
+		}
+		$this->view->mcpToken = $this->takeToken();
+	}
+
+	public function tokenAction(): void {
+		if (!FreshRSS_Auth::accessNeedsLogin() || !FreshRSS_Auth::hasAccess()
+			|| !Minz_Request::isPost() || !FreshRSS_Auth::isCsrfOk()) {
+			$this->problem(403, _t('ext.mcp.denied'));
+			return;
+		}
+		if (!FreshRSS_Context::systemConf()->api_enabled) {
+			$this->problem(403, _t('ext.mcp.enable'));
+			return;
+		}
+		try {
+			$token = Endpoint::oauth()->issuePersonalToken((string)Minz_User::name());
+			$this->stashToken($token);
+			Minz_Request::forward(['c' => 'mcpReader', 'a' => 'account'], true);
+		} catch (OAuthError $error) {
+			$this->problem($error->httpStatus, $error->getMessage());
+		} catch (Throwable $error) {
+			$this->problem(503, _t('ext.mcp.unavailable'));
+		}
 	}
 
 	public function revokeAction(): void {
@@ -81,9 +111,12 @@ final class FreshExtension_mcpReader_Controller extends FreshRSS_ActionControlle
 			}
 			if (!$post) {
 				$this->view->mcpPending = $id;
+				$this->view->mcpClient = self::hostOf((string)($query['client_id'] ?? ''));
+				$this->view->mcpRedirect = self::hostOf((string)($query['redirect_uri'] ?? ''));
+				$this->view->mcpLoopback = OAuth::isLoopbackHost($this->view->mcpRedirect);
 				return;
 			}
-			// Both OAuth operations revalidate the stored request and the current ChatGPT registration.
+			// Both OAuth operations revalidate the stored request and the client's published metadata.
 			$redirect = $_POST['decision'] === 'allow' ? $oauth->approve($query, $user) : $oauth->deny($query);
 			header('Location: ' . $redirect, true, 303);
 			exit;
@@ -100,6 +133,38 @@ final class FreshExtension_mcpReader_Controller extends FreshRSS_ActionControlle
 			// Installation errors must never expose credentials, private filesystem paths or pending request parameters.
 			$this->problem(503, _t('ext.mcp.unavailable'));
 		}
+	}
+
+	private function stashToken(string $token): void {
+		Minz_Session::lock();
+		try {
+			// FreshRSS paramArray keeps only string values at this level, so the deadline is stored as text.
+			Minz_Session::_param(self::TOKEN_FLASH, ['value' => $token, 'expires' => (string)(time() + 120)]);
+		} finally {
+			Minz_Session::unlock();
+		}
+	}
+
+	private function takeToken(): string {
+		Minz_Session::lock();
+		try {
+			$saved = Minz_Session::paramArray(self::TOKEN_FLASH);
+			Minz_Session::_param(self::TOKEN_FLASH, []);
+			$value = $saved['value'] ?? '';
+			$expires = $saved['expires'] ?? 0;
+			if (!is_string($value) || !preg_match('/^frmcp_[A-Za-z0-9_-]{43}$/D', $value)
+				|| !is_numeric($expires) || (int)$expires < time()) {
+				return '';
+			}
+			return $value;
+		} finally {
+			Minz_Session::unlock();
+		}
+	}
+
+	private static function hostOf(string $uri): string {
+		$host = parse_url($uri, PHP_URL_HOST);
+		return is_string($host) && $host !== '' ? $host : $uri;
 	}
 
 	private function requireLogin(array $return): bool {
